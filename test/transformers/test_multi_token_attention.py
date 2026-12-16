@@ -6,12 +6,20 @@ from test.utils import assert_verbose_allclose
 from test.utils import set_seed
 from test.utils import supports_bfloat16
 
+from liger_kernel.ops.multi_token_attention import _mask_inf_backward
+from liger_kernel.ops.multi_token_attention import _mask_inf_forward
 from liger_kernel.transformers.functional import liger_multi_token_attention
 from liger_kernel.transformers.multi_token_attention import LigerMultiTokenAttention
 from liger_kernel.utils import infer_device
 
 device = infer_device()
 set_seed()
+
+# The last of 129 score matrices of size 4096 x 4096 starts at element 2^31.
+_MASK_OVERFLOW_N = 129
+_MASK_OVERFLOW_L = 4096
+# scores and out in bf16
+_MASK_MIN_FREE_BYTES = 2 * _MASK_OVERFLOW_N * _MASK_OVERFLOW_L * _MASK_OVERFLOW_L * 2
 
 
 def _make_mask(L, device):
@@ -355,3 +363,22 @@ def test_sparse_multi_token_attention_functional(B, C_in, C_out, L, K, groups, b
     assert_verbose_allclose(weight1.grad, ref_attn.weight.grad, atol=atol, rtol=rtol)
     if bias:
         assert_verbose_allclose(bias1.grad, ref_attn.bias.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < _MASK_MIN_FREE_BYTES,
+    reason="requires 8.7 GB of free CUDA memory for batch offsets beyond the int32 range",
+)
+def test_mask_kernels_large_batch_offset():
+    """The causal-mask kernels must address score matrices whose offset exceeds 2^31 elements."""
+    L = _MASK_OVERFLOW_L
+    scores = torch.zeros(_MASK_OVERFLOW_N, L, L, dtype=torch.bfloat16, device="cuda")
+    scores[-1] = torch.randn(L, L, dtype=torch.bfloat16, device="cuda")
+    future = ~torch.tril(torch.ones(L, L, dtype=torch.bool, device="cuda"))
+
+    out = _mask_inf_forward(scores)
+    assert torch.equal(out[-1], scores[-1].masked_fill(future, -1e9))
+    del out
+
+    grad = _mask_inf_backward(scores)
+    assert torch.equal(grad[-1], scores[-1].masked_fill(future, 0.0))
